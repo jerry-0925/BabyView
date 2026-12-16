@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Experimental WiLoR MLX 2D detector with independent YOLO ownership evidence."""
+"""WiLoR MLX or PyTorch detector with independent YOLO ownership evidence."""
 import argparse
 import csv
 import hashlib
@@ -52,13 +52,26 @@ def load_detector(path):
     return HandPosePipeline(model, None)
 
 
+def torch_hands(model, frame, args):
+    from types import SimpleNamespace
+    result = model.predict(frame, device=args.device, imgsz=640, conf=args.confidence,
+                           max_det=args.max_hands, agnostic_nms=True, iou=.5, verbose=False)[0]
+    hands, converted = [], []
+    for x1, y1, x2, y2, score, cls in result.boxes.data.cpu().tolist():
+        h, w = frame.shape[:2]
+        if x2 > x1 and y2 > y1:
+            hands.append(SimpleNamespace(hand_side=model.names[int(cls)], confidence=score))
+            converted.append(((x1/w, y1/h, x2/w, y2/h), []))
+    return hands, converted
+
+
 def draw(frame, row, cv2):
     h, w = frame.shape[:2]
     color = {"self": (60, 220, 60), "other": (30, 160, 255), "unknown": (150, 150, 150)}[row["agent"]]
     x1, y1, x2, y2 = row["bbox_normalized"]
     cv2.rectangle(frame, (int(x1*w), int(y1*h)), (int(x2*w), int(y2*h)), color, 2)
     points = [(int(x*w), int(y*h)) for x, y in row["keypoints_2d_normalized"]]
-    for start, end in CONNECTIONS:
+    for start, end in (CONNECTIONS if points else []):
         cv2.line(frame, points[start], points[end], color, 1, cv2.LINE_AA)
     for point in points:
         cv2.circle(frame, point, 2, color, -1)
@@ -70,7 +83,10 @@ def process(args):
     import cv2
     import numpy as np
     from ultralytics import YOLO
-    detector = load_detector(args.detector)
+    pytorch = args.detector.suffix.lower() == ".pt"
+    detector = YOLO(str(args.detector)) if pytorch else load_detector(args.detector)
+    if pytorch and detector.names != {0: "left", 1: "right"}:
+        raise ValueError("Expected WiLoR left/right detector weights.")
     ownership = YOLO(str(args.yolo_model))
     if set(ownership.names.values()) != {"self", "other"}:
         raise ValueError("Ownership model must have exactly self/other classes.")
@@ -98,9 +114,12 @@ def process(args):
             ok, frame = cap.read()
             if not ok:
                 break
-            hands = detector(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), conf_threshold=args.confidence,
-                             include_3d=False, include_vertices=False)[:args.max_hands]
-            converted = [normalize(hand, width, height) for hand in hands]
+            if pytorch:
+                hands, converted = torch_hands(detector, frame, args)
+            else:
+                hands = detector(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), conf_threshold=args.confidence,
+                                 include_3d=False, include_vertices=False)[:args.max_hands]
+                converted = [normalize(hand, width, height) for hand in hands]
             boxes = [box for box, _ in converted]
             predictions = [(box, "unknown", hand.confidence) for box, hand in zip(boxes, hands)]
             ids, next_id = assign_box_tracks(predictions, tracks, frame_index, next_id)
@@ -130,7 +149,7 @@ def process(args):
                 left = cv2.resize(left, (width, height))
                 canvas = np.zeros((height+28, width*2, 3), dtype=np.uint8)
                 canvas[28:, :width], canvas[28:, width:] = left, frame
-                for x, title in [(4, "Current YOLO + MediaPipe"), (width+4, "WiLoR 2D + YOLO ownership")]:
+                for x, title in [(4, "Baseline"), (width+4, "WiLoR + YOLO ownership")]:
                     cv2.putText(canvas, title, (x, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255,255,255), 1)
                 comparison.write(canvas)
             frame_index += 1
@@ -153,7 +172,8 @@ def process(args):
     metadata = {"schema_version": 1, "settings": {k: str(v) if isinstance(v, Path) else v for k,v in vars(args).items()},
                 "detector_sha256": hashlib.sha256(args.detector.read_bytes()).hexdigest(),
                 "ownership_sha256": hashlib.sha256(args.yolo_model.read_bytes()).hexdigest(),
-                "keypoints": "2D normalized x,y only; no depth or keypoint confidence exported by upstream pipeline",
+                "backend": "pytorch" if pytorch else "mlx",
+                "keypoints": "Omitted for box-only PyTorch experiment" if pytorch else "2D normalized x,y only",
                 "summary": summary, "rows": rows}
     (args.output/"wilor_hand_tracks.json").write_text(json.dumps(metadata, allow_nan=False))
     (args.output/"summary.json").write_text(json.dumps(summary, indent=2))
@@ -186,7 +206,7 @@ if __name__ == "__main__":
     parser.add_argument("--yolo-model", type=Path, default=Path(__file__).parent/"models/self_other_yolo11s_75e.pt")
     parser.add_argument("--output", type=Path, default=Path("outputs/wilor"))
     parser.add_argument("--baseline-video", type=Path, help="Overlay from the same source, starting at frame zero.")
-    parser.add_argument("--device", default="mps", help="Device for ownership YOLO; WiLoR uses MLX.")
+    parser.add_argument("--device", default="mps", help="Device for ownership and .pt detectors.")
     parser.add_argument("--max-frames", type=int, default=900)
     parser.add_argument("--max-hands", type=int, default=4)
     parser.add_argument("--confidence", type=float, default=.35)
